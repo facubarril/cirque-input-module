@@ -508,6 +508,20 @@ static int pinnacle_init(const struct device *dev) {
         return ret;
     }
 
+    /*
+     * Every SPI transfer wakes the ASIC, so the sleep bit has to be the last
+     * thing written. Report the low-power timing registers first: this fork
+     * used to leave SleepInterval at 255, while the upstream Zephyr driver
+     * never touches 0x0C/0x0D at all. The measurement on this board showed
+     * 1.65 mA (Idle) with the sleep bit set, so the interval is the suspect.
+     */
+    uint8_t packet[2];
+    ret = pinnacle_seq_read(dev, PINNACLE_SLEEP_INTERVAL, packet, 2);
+
+    if (ret >= 0) {
+        LOG_INF("SleepInterval 0x%02x SleepTimer 0x%02x", packet[0], packet[1]);
+    }
+
     if (config->sleep_en) {
         /*
          * Do not fail init if the sensor refuses to sleep: a trackpad that
@@ -525,18 +539,6 @@ static int pinnacle_init(const struct device *dev) {
         if (ret < 0) {
             LOG_ERR("sleep mode could not be enabled, sensor stays awake");
         }
-    }
-
-    uint8_t packet[1];
-    ret = pinnacle_seq_read(dev, PINNACLE_SLEEP_INTERVAL, packet, 1);
-
-    if (ret >= 0) {
-        LOG_DBG("Default sleep interval %d", packet[0]);
-    }
-
-    ret = pinnacle_write(dev, PINNACLE_SLEEP_INTERVAL, 255);
-    if (ret < 0) {
-        LOG_DBG("Failed to update sleep interval %d", ret);
     }
 
     uint8_t feed_cfg2 = PINNACLE_FEED_CFG2_EN_IM | PINNACLE_FEED_CFG2_EN_BTN_SCRL;
