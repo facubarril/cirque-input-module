@@ -11,6 +11,10 @@
 
 LOG_MODULE_REGISTER(pinnacle, CONFIG_INPUT_LOG_LEVEL);
 
+/* Self-calibration after a reset: poll SW_CC for up to ~200 ms, like upstream. */
+#define PINNACLE_CALIBRATION_RETRY_COUNT 4
+#define PINNACLE_CALIBRATION_POLL_MS 50
+
 static int pinnacle_seq_read(const struct device *dev, const uint8_t addr, uint8_t *buf,
                              const uint8_t len) {
     const struct pinnacle_config *config = dev->config;
@@ -231,6 +235,7 @@ static int pinnacle_era_write(const struct device *dev, const uint16_t addr, uin
 
 static void pinnacle_report_data(const struct device *dev) {
     const struct pinnacle_config *config = dev->config;
+    struct pinnacle_data *data = dev->data;
     uint8_t packet[4]; /* 4th byte is the scroll wheel (Intellimouse mode) */
     int ret;
     ret = pinnacle_seq_read(dev, PINNACLE_STATUS1, packet, 1);
@@ -243,6 +248,15 @@ static void pinnacle_report_data(const struct device *dev) {
 
     // Ignore 0xFF packets that indicate communcation failure, or if SW_DR isn't asserted
     if (packet[0] == 0xFF || !(packet[0] & PINNACLE_STATUS1_SW_DR)) {
+        /*
+         * Nothing to report, but DR is a level line that only drops when
+         * STATUS1 is cleared, and the interrupt is edge triggered. Leaving it
+         * high here would swallow every later touch and keep the ASIC awake.
+         */
+        if (data->in_int) {
+            pinnacle_clear_status(dev);
+            data->in_int = false;
+        }
         return;
     }
     ret = pinnacle_seq_read(dev, PINNACLE_2_2_PACKET0, packet, 4);
@@ -253,7 +267,6 @@ static void pinnacle_report_data(const struct device *dev) {
 
     LOG_HEXDUMP_DBG(packet, 4, "Pinnacle Packets");
 
-    struct pinnacle_data *data = dev->data;
     uint8_t btn = packet[0] &
                   (PINNACLE_PACKET0_BTN_PRIM | PINNACLE_PACKET0_BTN_SEC | PINNACLE_PACKET0_BTN_AUX);
 
@@ -271,7 +284,7 @@ static void pinnacle_report_data(const struct device *dev) {
     if (data->in_int) {
         LOG_DBG("Clearing status bit");
         ret = pinnacle_clear_status(dev);
-        data->in_int = true;
+        data->in_int = false;
     }
 
     if (!config->no_taps && (btn || data->btn_cache)) {
@@ -398,9 +411,23 @@ static int pinnacle_force_recalibrate(const struct device *dev) {
         LOG_ERR("Failed to force calibration %d", ret);
     }
 
-    do {
-        pinnacle_seq_read(dev, PINNACLE_CAL_CFG, &val, 1);
-    } while (val & 0x01);
+    /*
+     * Wait for the ASIC to clear the calibration bit. Bounded on purpose: an
+     * unbounded loop here hangs the boot if the sensor answers 0xFF.
+     */
+    for (int attempt = 0; attempt < PINNACLE_CALIBRATION_RETRY_COUNT * 5; attempt++) {
+        if (pinnacle_seq_read(dev, PINNACLE_CAL_CFG, &val, 1) < 0) {
+            LOG_ERR("calibration status read failed");
+            return -EIO;
+        }
+        if (!(val & 0x01)) {
+            break;
+        }
+        k_msleep(PINNACLE_CALIBRATION_POLL_MS);
+    }
+    if (val & 0x01) {
+        LOG_WRN("forced calibration did not finish (cal_cfg 0x%02x)", val);
+    }
 
     return ret;
 }
@@ -485,6 +512,35 @@ static int pinnacle_init(const struct device *dev) {
         return ret;
     }
     k_msleep(20);
+
+    /*
+     * The reset starts a self-calibration. Upstream waits for SW_CC before
+     * touching any other register; this driver used to write configuration
+     * right away and hope the ASIC was ready. A pad that gets configured
+     * mid-calibration can end up tracking a phantom finger: it stays in
+     * Active (~2.7 mA), never raises DR and never idles, until the next
+     * power cycle. That matches the "sometimes it is dumb" behaviour.
+     */
+    uint8_t status = 0;
+    bool calibrated = false;
+    for (int attempt = 0; attempt < PINNACLE_CALIBRATION_RETRY_COUNT; attempt++) {
+        if (pinnacle_seq_read(dev, PINNACLE_STATUS1, &status, 1) == 0 &&
+            (status & PINNACLE_STATUS1_SW_CC) != 0) {
+            calibrated = true;
+            break;
+        }
+        k_msleep(PINNACLE_CALIBRATION_POLL_MS);
+    }
+    if (!calibrated) {
+        LOG_WRN("calibration did not complete (status 0x%02x)", status);
+    }
+
+    ret = pinnacle_write(dev, PINNACLE_STATUS1, 0); // Clear CC
+    if (ret < 0) {
+        LOG_ERR("can't clear status %d", ret);
+        return ret;
+    }
+
     ret = pinnacle_write(dev, PINNACLE_Z_IDLE, 0x05); // No Z-Idle packets
     if (ret < 0) {
         LOG_ERR("can't write %d", ret);
@@ -506,39 +562,6 @@ static int pinnacle_init(const struct device *dev) {
     if (ret < 0) {
         LOG_ERR("Failed to force recalibration %d", ret);
         return ret;
-    }
-
-    /*
-     * Every SPI transfer wakes the ASIC, so the sleep bit has to be the last
-     * thing written. Report the low-power timing registers first: this fork
-     * used to leave SleepInterval at 255, while the upstream Zephyr driver
-     * never touches 0x0C/0x0D at all. The measurement on this board showed
-     * 1.65 mA (Idle) with the sleep bit set, so the interval is the suspect.
-     */
-    uint8_t packet[2];
-    ret = pinnacle_seq_read(dev, PINNACLE_SLEEP_INTERVAL, packet, 2);
-
-    if (ret >= 0) {
-        LOG_INF("SleepInterval 0x%02x SleepTimer 0x%02x", packet[0], packet[1]);
-    }
-
-    if (config->sleep_en) {
-        /*
-         * Do not fail init if the sensor refuses to sleep: a trackpad that
-         * draws too much is still a working trackpad, one that never
-         * initializes is not. Retry a couple of times and complain loudly.
-         */
-        for (int attempt = 0; attempt < 3; attempt++) {
-            ret = pinnacle_set_sleep(dev, true);
-            if (ret == 0) {
-                break;
-            }
-            LOG_WRN("sleep mode attempt %d failed (%d)", attempt + 1, ret);
-            k_msleep(10);
-        }
-        if (ret < 0) {
-            LOG_ERR("sleep mode could not be enabled, sensor stays awake");
-        }
     }
 
     uint8_t feed_cfg2 = PINNACLE_FEED_CFG2_EN_IM | PINNACLE_FEED_CFG2_EN_BTN_SCRL;
@@ -588,9 +611,49 @@ static int pinnacle_init(const struct device *dev) {
 
     k_work_init(&data->work, pinnacle_work_cb);
 
-    pinnacle_write(dev, PINNACLE_FEED_CFG1, feed_cfg1);
-
     set_int(dev, true);
+
+    /*
+     * The DR interrupt is edge triggered. If DR is already high when the
+     * interrupt is armed, no new edge will ever arrive and the pending packet
+     * is never read: the ASIC keeps believing the finger is still down and
+     * stays in Active (~2.7 mA) until the next power cycle. Drain it now.
+     */
+    if (gpio_pin_get_dt(&config->dr) > 0) {
+        LOG_DBG("DR already asserted after init, reading pending packet");
+        k_work_submit(&data->work);
+    }
+
+    /*
+     * Every SPI transfer wakes the ASIC, so the sleep bit is written last,
+     * after every other register and after the interrupt is armed. Log the
+     * low-power timing registers first: they are factory values (0x49/0x27)
+     * and this fork used to overwrite SleepInterval with 255, which kept the
+     * sensor in Idle (1.65 mA) instead of Sleep (40 uA).
+     */
+    uint8_t packet[2];
+    if (pinnacle_seq_read(dev, PINNACLE_SLEEP_INTERVAL, packet, 2) == 0) {
+        LOG_INF("SleepInterval 0x%02x SleepTimer 0x%02x", packet[0], packet[1]);
+    }
+
+    if (config->sleep_en) {
+        /*
+         * Do not fail init if the sensor refuses to sleep: a trackpad that
+         * draws too much is still a working trackpad, one that never
+         * initializes is not. Retry a couple of times and complain loudly.
+         */
+        for (int attempt = 0; attempt < 3; attempt++) {
+            ret = pinnacle_set_sleep(dev, true);
+            if (ret == 0) {
+                break;
+            }
+            LOG_WRN("sleep mode attempt %d failed (%d)", attempt + 1, ret);
+            k_msleep(10);
+        }
+        if (ret < 0) {
+            LOG_ERR("sleep mode could not be enabled, sensor stays awake");
+        }
+    }
 
     return 0;
 }
@@ -598,8 +661,19 @@ static int pinnacle_init(const struct device *dev) {
 #if IS_ENABLED(CONFIG_PM_DEVICE)
 
 static int pinnacle_pm_action(const struct device *dev, enum pm_device_action action) {
+    const struct pinnacle_config *config = dev->config;
+
     switch (action) {
     case PM_DEVICE_ACTION_SUSPEND:
+        /*
+         * Last chance before the MCU sleeps: if the sleep bit got lost (or was
+         * never written because the ASIC kept its registers across a reset),
+         * put the sensor down now. When the bit is already set this is a
+         * single read and the ASIC goes back to sleep on its own.
+         */
+        if (config->sleep_en) {
+            pinnacle_set_sleep(dev, true);
+        }
         return set_int(dev, false);
     case PM_DEVICE_ACTION_RESUME:
         return set_int(dev, true);
